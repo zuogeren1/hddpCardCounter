@@ -664,28 +664,145 @@ object Vision {
         return true to isRedInk(px, jmask)
     }
 
+    private fun extractDoubleRowBoxes(bmp: Bitmap, blob: Box, lay: Layout): Pair<List<Box>, List<Box>>? {
+        val r2y1 = blob.y2 - lay.px(119)
+        if (r2y1 <= blob.y1 + lay.px(24)) return null
+        // 1) 从完全低于第一行的底带定位第二行左右边界
+        val botY1 = max(blob.y1, blob.y2 - lay.px(22))
+        val botY2 = max(botY1 + 1, blob.y2 - lay.px(6))
+        val botBox = Box(blob.x1, botY1, blob.x2, botY2).clamp(lay.w, lay.h)
+        if (botBox.w <= 0 || botBox.h <= 0) return null
+        val botPx = readPixels(bmp, botBox)
+        var r2MinX = -1
+        var r2MaxX = -1
+        for (x in 0 until botBox.w) {
+            var wc = 0
+            for (y in 0 until botBox.h) if (isWhite(botPx[y * botBox.w + x], 180)) wc++
+            if (wc.toFloat() / botBox.h > 0.50f) {
+                if (r2MinX < 0) r2MinX = x
+                r2MaxX = x
+            }
+        }
+        if (r2MinX < 0 || r2MaxX - r2MinX + 1 < lay.px(60)) return null
+        val r2Blob = Box(blob.x1 + r2MinX, r2y1, blob.x1 + r2MaxX + 1, blob.y2).clamp(lay.w, lay.h)
+
+        // 2) 在第一行自身白底区间内定位左/右边界与竖直卡缝（避开第二行错位接缝与透视暗边）
+        val r1Sy1 = (blob.y1 + lay.px(6)).coerceIn(0, lay.h)
+        val r1Sy2 = max(r1Sy1 + 1, r2y1 - lay.px(3)).coerceIn(r1Sy1 + 1, lay.h)
+        val r1BandBox = Box(blob.x1, r1Sy1, blob.x2, r1Sy2).clamp(lay.w, lay.h)
+        if (r1BandBox.w <= 0 || r1BandBox.h <= 0) return null
+        val r1Px = readPixels(bmp, r1BandBox)
+        var r1MinX = -1
+        var r1MaxX = -1
+        for (x in 0 until r1BandBox.w) {
+            var wc = 0
+            for (y in 0 until r1BandBox.h) if (isWhite(r1Px[y * r1BandBox.w + x], 180)) wc++
+            if (wc.toFloat() / r1BandBox.h > 0.35f) {
+                if (r1MinX < 0) r1MinX = x
+                r1MaxX = x
+            }
+        }
+        if (r1MinX < 0 || r1MaxX - r1MinX + 1 < lay.px(60)) return null
+        val r1X1 = max(blob.x1, blob.x1 + r1MinX - lay.px(3))
+        val r1X2 = min(blob.x2, blob.x1 + r1MaxX + 1)
+        val r1W = r1X2 - r1X1
+        if (r1W <= lay.px(40)) return null
+
+        val r1Off = r1X1 - blob.x1
+        val score = FloatArray(r1W) { x ->
+            var d = 0
+            val sx = r1Off + x
+            for (y in 0 until r1BandBox.h) if (luma(r1Px[y * r1BandBox.w + sx]) < 215) d++
+            d.toFloat() / r1BandBox.h
+        }
+        val leftMargin = lay.px(12)
+        val endLimit = max(leftMargin, r1W - lay.px(65))
+        val raw = ArrayList<Pair<Int, Float>>()
+        var i = leftMargin
+        while (i < endLimit) {
+            if (score[i] > 0.72f) {
+                var j = i
+                var peak = i
+                while (j < endLimit && score[j] > 0.65f) {
+                    if (score[j] > score[peak]) peak = j
+                    j++
+                }
+                raw.add(peak to score[peak])
+                i = j
+            } else {
+                i++
+            }
+        }
+        val minStep = max(18, lay.px(36))
+        val clean = ArrayList<Pair<Int, Float>>()
+        for (item in raw) {
+            if (clean.isEmpty() || item.first - clean.last().first >= minStep) {
+                clean.add(item)
+            } else if (item.second > clean.last().second) {
+                clean[clean.lastIndex] = item
+            }
+        }
+        val half = max(1, lay.px(1))
+        val r1Y2 = min(blob.y2, blob.y1 + max(20, lay.px(44)))
+        val r1Boxes = ArrayList<Box>()
+        var curX = r1X1
+        for ((peak, _) in clean) {
+            val cx2 = r1X1 + peak - half
+            if (cx2 - curX >= lay.px(18)) r1Boxes.add(Box(curX, blob.y1, cx2, r1Y2).clamp(lay.w, lay.h))
+            curX = r1X1 + peak + half + 1
+        }
+        val lastX2 = min(r1X2 - lay.px(2), curX + lay.px(56))
+        if (lastX2 - curX >= lay.px(18)) r1Boxes.add(Box(curX, blob.y1, lastX2, r1Y2).clamp(lay.w, lay.h))
+
+        val r2Boxes = slicePlayedCards(bmp, r2Blob, lay)
+        return r1Boxes to r2Boxes
+    }
+
     private fun readPlayedSide(bmp: Bitmap, region: Box, tpl: TemplateSet, lay: Layout): Triple<List<Rank>, Int, Int> {
         val blob = findPlayedBlob(bmp, region, lay) ?: return Triple(emptyList(), 0, 0)
-        // 过滤半空飞行的牌面
-        if (blob.y1 < lay.px(486) || blob.y2 < lay.px(602)) return Triple(emptyList(), 0, 0)
-        val boxes = slicePlayedCards(bmp, blob, lay)
-        val out = ArrayList<Rank>()
-        var unrec = 0
-        for (sl in boxes) {
-            if (sl.w <= 4 || sl.h <= 4) continue
-            val (isJ, isRed) = detectPlayedJoker(bmp, blob, sl.x1, sl.x2, lay)
-            if (isJ) {
-                out.add(if (isRed) Rank.BIG_JOKER else Rank.SMALL_JOKER)
-                continue
-            }
-            val ext = extractRankMask(readPixels(bmp, sl), sl.w, sl.h, lay, isPlayed = true) ?: continue
-            if (ext.isJoker) {
-                out.add(if (ext.isRed) Rank.BIG_JOKER else Rank.SMALL_JOKER)
-                continue
-            }
-            val (r, _) = tpl.matchRank(ext.bin, ext.w, ext.h, preferPlayed = true, minScore = 0.58)
-            if (r == null) unrec++ else out.add(r)
+        val isDouble = blob.h >= lay.px(142)
+        // 过滤半空飞行的牌面（单行落桌 y1≈493..498, y2≈613；双行落桌 y1≈467, y2≈635 @1440p）
+        if (isDouble) {
+            if (blob.y1 < lay.px(448) || blob.y2 < lay.px(612)) return Triple(emptyList(), 0, 0)
+        } else {
+            if (blob.y1 < lay.px(486) || blob.y2 < lay.px(602)) return Triple(emptyList(), 0, 0)
         }
+
+        fun matchBoxes(boxes: List<Box>, allowJoker: Boolean): Pair<List<Rank>, Int> {
+            val out = ArrayList<Rank>()
+            var unrec = 0
+            for (sl in boxes) {
+                if (sl.w <= 4 || sl.h <= 4) continue
+                if (allowJoker) {
+                    val (isJ, isRed) = detectPlayedJoker(bmp, blob, sl.x1, sl.x2, lay)
+                    if (isJ) {
+                        out.add(if (isRed) Rank.BIG_JOKER else Rank.SMALL_JOKER)
+                        continue
+                    }
+                }
+                val ext = extractRankMask(readPixels(bmp, sl), sl.w, sl.h, lay, isPlayed = true) ?: continue
+                if (ext.isJoker) {
+                    out.add(if (ext.isRed) Rank.BIG_JOKER else Rank.SMALL_JOKER)
+                    continue
+                }
+                val (r, _) = tpl.matchRank(ext.bin, ext.w, ext.h, preferPlayed = true, minScore = 0.58)
+                if (r == null) unrec++ else out.add(r)
+            }
+            return out to unrec
+        }
+
+        if (isDouble) {
+            val split = extractDoubleRowBoxes(bmp, blob, lay)
+            if (split != null) {
+                val (r1Ranks, r1Unrec) = matchBoxes(split.first, allowJoker = false)
+                val (r2Ranks, r2Unrec) = matchBoxes(split.second, allowJoker = false)
+                val all = r1Ranks + r2Ranks
+                val unrec = r1Unrec + r2Unrec
+                return Triple(all, all.size + unrec, unrec)
+            }
+        }
+
+        val (out, unrec) = matchBoxes(slicePlayedCards(bmp, blob, lay), allowJoker = true)
         return Triple(out, out.size + unrec, unrec)
     }
 

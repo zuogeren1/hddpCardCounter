@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.zuogeren.hddpcounter"
         minSdk = 29
         targetSdk = 36
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 101
+        versionName = "1.0.1"
     }
 
     buildFeatures {

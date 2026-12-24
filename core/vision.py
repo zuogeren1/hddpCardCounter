@@ -487,6 +487,83 @@ def _detect_played_joker(frame: np.ndarray, blob: Box, x1: int, x2: int, layout:
     return True, is_red_ink(full, jmask)
 
 
+def _extract_double_row_boxes(
+    frame: np.ndarray,
+    blob: Box,
+    layout: Layout,
+) -> tuple[list[tuple[int, int, int, int]], Box, list[tuple[int, int, int, int]]] | None:
+    """将双行重叠出牌（如 7+ 张长顺子/连对/飞机）拆成 (row1_boxes, row2_blob, row2_boxes)。"""
+    r2_y1 = blob.y2 - layout.px(119)
+    if r2_y1 <= blob.y1 + layout.px(24):
+        return None
+    # 1) 从完全低于第一行的底带定位第二行左右边界
+    bot_y1 = max(blob.y1, blob.y2 - layout.px(22))
+    bot_y2 = max(bot_y1 + 1, blob.y2 - layout.px(6))
+    bot = frame[bot_y1:bot_y2, blob.x1:blob.x2]
+    if bot.size == 0:
+        return None
+    wbot = ((bot[:, :, 0] > 180) & (bot[:, :, 1] > 180) & (bot[:, :, 2] > 180)).mean(axis=0)
+    xs_bot = np.where(wbot > 0.50)[0]
+    if xs_bot.size < layout.px(60):
+        return None
+    r2_x1 = blob.x1 + int(xs_bot[0])
+    r2_x2 = blob.x1 + int(xs_bot[-1]) + 1
+    r2_blob = Box(r2_x1, r2_y1, r2_x2, blob.y2)
+
+    # 2) 在第一行自身白底区间内定位左/右边界与竖直卡缝（避开第二行错位接缝与透视暗边）
+    r1_sy1 = blob.y1 + layout.px(6)
+    r1_sy2 = max(r1_sy1 + 1, r2_y1 - layout.px(3))
+    r1_roi = frame[r1_sy1:r1_sy2, blob.x1:blob.x2]
+    if r1_roi.size == 0:
+        return None
+    wm1 = ((r1_roi[:, :, 0] > 180) & (r1_roi[:, :, 1] > 180) & (r1_roi[:, :, 2] > 180)).mean(axis=0)
+    xs1 = np.where(wm1 > 0.35)[0]
+    if xs1.size < layout.px(60):
+        return None
+    r1_x1 = max(blob.x1, blob.x1 + int(xs1[0]) - layout.px(3))
+    r1_x2 = min(blob.x2, blob.x1 + int(xs1[-1]) + 1)
+
+    r1_gray = cv2.cvtColor(frame[r1_sy1:r1_sy2, r1_x1:r1_x2], cv2.COLOR_BGR2GRAY)
+    r1_seam = (r1_gray < 215).mean(axis=0)
+    left_margin = layout.px(12)
+    end_limit = max(left_margin, len(r1_seam) - layout.px(65))
+    raw_seams: list[tuple[int, float]] = []
+    i = left_margin
+    while i < end_limit:
+        if r1_seam[i] > 0.72:
+            j = i
+            while j < end_limit and r1_seam[j] > 0.65:
+                j += 1
+            peak = i + int(np.argmax(r1_seam[i:j]))
+            raw_seams.append((peak, float(r1_seam[peak])))
+            i = j
+        else:
+            i += 1
+    min_step = max(18, layout.px(36))
+    clean_seams: list[tuple[int, float]] = []
+    for pk, sc in raw_seams:
+        if not clean_seams or pk - clean_seams[-1][0] >= min_step:
+            clean_seams.append((pk, sc))
+        elif sc > clean_seams[-1][1]:
+            clean_seams[-1] = (pk, sc)
+
+    half = max(1, layout.px(1))
+    r1_y2 = min(blob.y2, blob.y1 + max(20, layout.px(44)))
+    r1_boxes: list[tuple[int, int, int, int]] = []
+    cur_x = r1_x1
+    for pk, _ in clean_seams:
+        cx2 = r1_x1 + pk - half
+        if cx2 - cur_x >= layout.px(18):
+            r1_boxes.append((cur_x, blob.y1, cx2, r1_y2))
+        cur_x = r1_x1 + pk + half + 1
+    last_x2 = min(r1_x2 - layout.px(2), cur_x + layout.px(56))
+    if last_x2 - cur_x >= layout.px(18):
+        r1_boxes.append((cur_x, blob.y1, last_x2, r1_y2))
+
+    r2_boxes = _slice_played_cards(frame, r2_blob, layout)
+    return r1_boxes, r2_blob, r2_boxes
+
+
 def read_played_side(
     frame: np.ndarray,
     region: Box,
@@ -495,35 +572,56 @@ def read_played_side(
 ) -> tuple[list[Rank], int, int]:
     """读取左侧或右侧对手出牌区的点数列表。
 
+    兼容单行与双行重叠出牌（7+ 张长顺子/连对/飞机）。
     返回 (识别点数列表, 切分张数, 未识别张数)。
     """
     blob = _find_played_blob(frame, region, layout)
     if blob is None:
         return [], 0, 0
-    # 过滤仍在半空飞行的牌面（实拍落桌后 y1≈493..498@1440p, y2≈613@1440p）
-    if blob.y1 < layout.px(486) or blob.y2 < layout.px(602):
-        return [], 0, 0
+    is_double = blob.h >= layout.px(142)
+    # 过滤仍在半空飞行的牌面（单行落桌 y1≈493..498, y2≈613；双行落桌 y1≈467, y2≈635 @1440p）
+    if is_double:
+        if blob.y1 < layout.px(448) or blob.y2 < layout.px(612):
+            return [], 0, 0
+    else:
+        if blob.y1 < layout.px(486) or blob.y2 < layout.px(602):
+            return [], 0, 0
+
+    def _match_boxes(boxes: list[tuple[int, int, int, int]], *, allow_joker: bool) -> tuple[list[Rank], int]:
+        out: list[Rank] = []
+        unrec = 0
+        for (x1, y1, x2, y2) in boxes:
+            if allow_joker:
+                is_j, is_red = _detect_played_joker(frame, blob, x1, x2, layout)
+                if is_j:
+                    out.append(Rank.BIG_JOKER if is_red else Rank.SMALL_JOKER)
+                    continue
+            sl = frame[y1:y2, x1:x2]
+            mask, is_joker, is_red = _extract_rank_mask_from_slice(sl, layout, is_played=True)
+            if mask is None:
+                continue
+            if is_joker:
+                out.append(Rank.BIG_JOKER if is_red else Rank.SMALL_JOKER)
+                continue
+            r, _sc = tpl.match_rank(mask, prefer_played=True, min_score=0.58)
+            if r is None:
+                unrec += 1
+            else:
+                out.append(r)
+        return out, unrec
+
+    if is_double:
+        split = _extract_double_row_boxes(frame, blob, layout)
+        if split is not None:
+            r1_boxes, _r2_blob, r2_boxes = split
+            r1_ranks, r1_unrec = _match_boxes(r1_boxes, allow_joker=False)
+            r2_ranks, r2_unrec = _match_boxes(r2_boxes, allow_joker=False)
+            ranks = r1_ranks + r2_ranks
+            unrec = r1_unrec + r2_unrec
+            return ranks, len(ranks) + unrec, unrec
+
     boxes = _slice_played_cards(frame, blob, layout)
-    ranks: list[Rank] = []
-    unrecognized = 0
-    for (x1, y1, x2, y2) in boxes:
-        is_j, is_red = _detect_played_joker(frame, blob, x1, x2, layout)
-        if is_j:
-            ranks.append(Rank.BIG_JOKER if is_red else Rank.SMALL_JOKER)
-            continue
-        sl = frame[y1:y2, x1:x2]
-        mask, is_joker, is_red = _extract_rank_mask_from_slice(sl, layout, is_played=True)
-        if mask is None:
-            # 可能是右侧空白边条，跳过而非记为未识别
-            continue
-        if is_joker:
-            ranks.append(Rank.BIG_JOKER if is_red else Rank.SMALL_JOKER)
-            continue
-        r, _sc = tpl.match_rank(mask, prefer_played=True, min_score=0.58)
-        if r is None:
-            unrecognized += 1
-        else:
-            ranks.append(r)
+    ranks, unrecognized = _match_boxes(boxes, allow_joker=True)
     return ranks, len(ranks) + unrecognized, unrecognized
 
 
